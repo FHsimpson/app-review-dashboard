@@ -35,5 +35,19 @@ service cloud.firestore {
     // 팀원 목록·GitHub 토큰: 관리자만 변경
     match /config/members { allow read: if isMember(); allow write: if isAdmin(); }
     match /config/github  { allow read: if isMember(); allow write: if isAdmin(); }
+
+    // 접근 요청: 로그인한 사람은 자기 이메일로 1건만 요청, 관리자가 승인(팀원 추가 후 삭제)·거절(삭제)
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    match /requests/{em} {
+      allow read: if isAdmin() || (signedIn() && em == email());
+      allow create: if signedIn() && em == email()
+        && request.resource.data.keys().hasOnly(['email', 'name', 'at'])
+        && request.resource.data.email == email()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 100
+        && request.resource.data.at == request.time;
+      allow delete: if isAdmin() || (signedIn() && em == email());
+    }
   }
 }
