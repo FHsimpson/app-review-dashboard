@@ -200,12 +200,16 @@ dialog p{font-size:13px;color:var(--sub);margin:0 0 8px}
   <div class="box">
     <h2 id="gateTitle">팀 계정으로 로그인</h2>
     <p id="gateMsg">등록된 Google 계정으로 로그인하면 팀원과 같은 확인 현황을 봅니다.</p>
+    <button class="btn primary" id="btnRequest" hidden>접근 요청 보내기</button>
     <button class="btn primary" id="btnLogin">Google 계정으로 로그인</button>
   </div>
 </div>
 
 <dialog id="dlg">
   <h2>설정</h2>
+  <h3>접근 요청</h3>
+  <p id="reqEmpty">대기 중인 요청이 없습니다.</p>
+  <ul class="members" id="reqList"></ul>
   <h3>팀원</h3>
   <p>여기 등록된 Google 계정만 이 페이지를 볼 수 있습니다.</p>
   <ul class="members" id="memberList"></ul>
@@ -280,7 +284,7 @@ function toast(msg, ms = 3500) {
 
 /* =========================================================== 상태 */
 const S = {
-  reviews: [], status: {}, issueStatus: {}, meta: null, members: null, github: null,
+  reviews: [], status: {}, issueStatus: {}, meta: null, members: null, github: null, requests: [],
   user: null, app: "nf",
   f: { store: "", state: "", issueOnly: false, q: "", issue: "" },
   refreshAt: 0,
@@ -324,13 +328,36 @@ async function firebaseStore() {
   };
   $("btnLogout").onclick = () => A.signOut(auth);
 
+  let reqWatch = null, hadRequest = false;
+  const reqRef = () => F.doc(db, "requests", S.user.email);
+  const showPending = () => {
+    $("btnRequest").hidden = true;
+    showGate("승인 대기 중", `${S.user.email} 계정으로 접근을 요청했습니다. 관리자가 승인하면 이 화면이 자동으로 열립니다.`, true);
+  };
   const denied = () => {
-    showGate("접근 권한이 없습니다", `${S.user.email} 계정이 팀원으로 등록되어 있지 않습니다. 관리자에게 이 이메일을 추가해 달라고 요청하세요.`, true);
+    if (reqWatch) return;
+    reqWatch = F.onSnapshot(reqRef(), s => {
+      if (s.exists()) { hadRequest = true; showPending(); return; }
+      if (hadRequest) { location.reload(); return; } // 승인 또는 거절로 요청이 처리됨
+      $("btnRequest").hidden = false;
+      showGate("접근 권한이 없습니다", `${S.user.email} 계정은 아직 팀원이 아닙니다. 접근 요청을 보내면 관리자가 승인합니다.`, true);
+    }, () => {
+      $("btnRequest").hidden = true;
+      showGate("접근 권한이 없습니다", `${S.user.email} 계정이 팀원으로 등록되어 있지 않습니다. 관리자에게 이 이메일을 추가해 달라고 요청하세요.`, true);
+    });
+  };
+  $("btnRequest").onclick = async () => {
+    $("btnRequest").disabled = true;
+    try { await F.setDoc(reqRef(), { email: S.user.email, name: String(S.user.name || "").slice(0, 100), at: F.serverTimestamp() }); toast("접근 요청을 보냈습니다."); }
+    catch (e) { toast("요청을 보내지 못했습니다: " + e.code); }
+    $("btnRequest").disabled = false;
   };
 
   A.onAuthStateChanged(auth, user => {
     unsubs.forEach(u => u()); unsubs = [];
-    if (!user) { S.user = null; showGate("팀 계정으로 로그인", "등록된 Google 계정으로 로그인하면 팀원과 같은 확인 현황을 봅니다."); renderHeader(); return; }
+    if (reqWatch) { reqWatch(); reqWatch = null; hadRequest = false; }
+    $("btnRequest").hidden = true; S.requests = [];
+    if (!user) { S.user = null; showGate("팀 계정으로 로그인", "Google 계정으로 로그인하세요. 처음 들어오셨다면 로그인 후 접근 요청을 보낼 수 있습니다."); renderHeader(); return; }
     S.user = { email: (user.email || "").toLowerCase(), name: user.displayName || user.email };
     $("gate").hidden = true;
     renderHeader();
@@ -344,6 +371,11 @@ async function firebaseStore() {
     unsubs.push(F.onSnapshot(F.collection(db, "issueStatus"), s => { S.issueStatus = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); renderAll(); }, onErr));
     unsubs.push(F.onSnapshot(F.doc(db, "meta", "lastRun"), s => { onMeta(s.data() || null); }, () => {}));
     unsubs.push(F.onSnapshot(F.doc(db, "config", "github"), s => { S.github = s.data() || null; renderSettings(); }, () => {}));
+    // 접근 요청 목록: 관리자만 읽을 수 있음 (팀원은 권한 오류를 조용히 무시)
+    unsubs.push(F.onSnapshot(F.collection(db, "requests"), s => {
+      S.requests = s.docs.map(d => d.data()).sort((a, b) => (toDate(a.at) || 0) - (toDate(b.at) || 0));
+      renderHeader(); renderSettings();
+    }, () => { S.requests = []; renderHeader(); }));
   });
 
   return {
@@ -384,6 +416,18 @@ async function firebaseStore() {
     async saveMembers(next) {
       try { await F.setDoc(F.doc(db, "config", "members"), next); }
       catch (e) { toast("저장하지 못했습니다: " + e.code); }
+    },
+    async approve(email) {
+      const m = S.members || { emails: [], admins: [] };
+      try {
+        await F.setDoc(F.doc(db, "config", "members"), { ...m, emails: [...new Set([...(m.emails || []), email])], admins: m.admins || [] });
+        await F.deleteDoc(F.doc(db, "requests", email));
+        toast(`${email} 계정을 승인했습니다.`);
+      } catch (e) { toast("승인하지 못했습니다: " + e.code); }
+    },
+    async reject(email) {
+      try { await F.deleteDoc(F.doc(db, "requests", email)); toast(`${email} 요청을 거절했습니다.`); }
+      catch (e) { toast("거절하지 못했습니다: " + e.code); }
     },
     async saveToken(token) {
       try { await F.setDoc(F.doc(db, "config", "github"), { token, by: S.user.email, at: F.serverTimestamp() }); toast("토큰을 저장했습니다."); }
@@ -468,6 +512,9 @@ function renderHeader() {
   $("btnLogout").hidden = DEMO || !u;
   const isAdmin = !DEMO && u && S.members && (S.members.admins || []).includes(u.email);
   $("btnSettings").hidden = !isAdmin;
+  const n = isAdmin ? (S.requests || []).length : 0;
+  $("btnSettings").textContent = n ? `설정 · 요청 ${n}` : "설정";
+  $("btnSettings").classList.toggle("primary", n > 0);
   if (DEMO) {
     $("banner").hidden = false;
     $("banner").textContent = "데모 모드입니다. Firebase와 GitHub 연결을 마치면 팀원이 같은 확인 상태를 보고, [리뷰 최신화]로 새 리뷰를 가져올 수 있습니다.";
@@ -572,6 +619,11 @@ function renderSettings() {
   $("memberList").innerHTML = (m.emails || []).map(e => `<li><span>${esc(e)}</span>
     ${admins.includes(e) ? '<span class="tag">관리자</span>' : ""}
     ${e === S.user.email ? "" : `<button type="button" class="btn" data-remove="${esc(e)}">삭제</button>`}</li>`).join("");
+  const reqs = S.requests || [];
+  $("reqEmpty").hidden = reqs.length > 0; $("reqList").hidden = !reqs.length;
+  $("reqList").innerHTML = reqs.map(r => `<li><span>${esc(r.name && r.name !== r.email ? `${r.name} (${r.email})` : r.email)}</span>
+    <button type="button" class="btn primary" data-approve="${esc(r.email)}">승인</button>
+    <button type="button" class="btn" data-reject="${esc(r.email)}">거절</button></li>`).join("");
   const g = S.github;
   $("tokenState").textContent = g && g.token ? `등록됨 (${g.by || ""}, ${fmt(toDate(g.at))}). 바꾸려면 새 토큰을 붙여넣고 저장하세요.` : "아직 등록되지 않았습니다. 등록 전에는 [리뷰 최신화]가 동작하지 않습니다.";
 }
@@ -605,6 +657,13 @@ document.addEventListener("click", async e => {
     return;
   }
   if (e.target.matches("[data-clear-issue]")) { S.f.issue = ""; renderList(); return; }
+  const ap = e.target.closest("[data-approve]");
+  if (ap) { ap.disabled = true; await store.approve(ap.dataset.approve); return; }
+  const rj = e.target.closest("[data-reject]");
+  if (rj) {
+    if (!confirm(`${rj.dataset.reject} 요청을 거절할까요?`)) return;
+    await store.reject(rj.dataset.reject); return;
+  }
   const rm = e.target.closest("[data-remove]");
   if (rm) {
     const m = S.members, email = rm.dataset.remove;
